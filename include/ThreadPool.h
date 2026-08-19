@@ -1,3 +1,5 @@
+#pragma once
+
 #include <iostream>
 #include <thread>
 #include <functional>
@@ -5,6 +7,9 @@
 #include <vector>
 #include <future>
 #include <type_traits>
+#include <mutex>
+#include <stdexcept>
+#include <algorithm>
 
 #include "../include/ThreadSafeQueue.h"
 
@@ -17,9 +22,16 @@ class ThreadPool{
         std::atomic<size_t> tasksSubmitted{0};
         std::atomic<size_t> tasksCompleted{0};
         std::atomic<size_t> peakQueueSize{0};
+
+        std::mutex stateMutex;
+
     public:
 
         ThreadPool(size_t numThreads = std::thread::hardware_concurrency()){
+
+            if(numThreads == 0)
+                numThreads = 1;
+
             for(int i=0;i<numThreads;i++){
                 workers.emplace_back(&ThreadPool::workerLoop, this);
             }
@@ -32,14 +44,28 @@ class ThreadPool{
                 if(!tasks.pop(task, stop))
                     break;
 
-                task();
-                ++tasksCompleted;
+                try{
+                    task();
+                    ++tasksCompleted;
+                }
+                catch(...){
+                    // Prevent one task from terminating the worker.
+                }
             }
         }
 
         ~ThreadPool(){
-            stop=true;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+
+                if(stop)
+                    return;
+
+                stop=true;
+            }
+
             tasks.notify();
+
             for(auto& t:workers){
                 if(t.joinable()){
                     t.join();
@@ -48,18 +74,32 @@ class ThreadPool{
         }
 
         void enqueue(std::function<void()> task){
-            tasks.push(std::move(task));
-            ++tasksSubmitted;
 
-            peakQueueSize.store(
-                std::max(
-                    peakQueueSize.load(),
-                    tasks.size()
-                )
-            );
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+
+                if(stop){
+                    throw std::runtime_error(
+                        "Cannot enqueue task after shutdown."
+                    );
+                }
+
+                tasks.push(std::move(task));
+                ++tasksSubmitted;
+            }
+
+            size_t currentSize = tasks.size();
+
+            size_t currentPeak = peakQueueSize.load();
+
+            while(currentSize > currentPeak &&
+                  !peakQueueSize.compare_exchange_weak(
+                      currentPeak,
+                      currentSize
+                  ));
+
         }
         
-        // Submit a task and receive its result asynchronously.
         template<typename F>
         auto submit(F&& f)
             -> std::future<std::invoke_result_t<F>>
@@ -70,14 +110,14 @@ class ThreadPool{
             std::forward<F>(f)
             );
 
-            std::future<ReturnType> result = task->get_future();
+             std::future<ReturnType> result = task->get_future();
 
-            enqueue([task]()
+             enqueue([task]()
             {
              (*task)();
             });
 
-        return result;
+             return result;
         }
 
         void printStats() const{
